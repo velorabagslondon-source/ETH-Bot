@@ -1,0 +1,60 @@
+# ETH Signal Bot — Python 3.9 compatible requirements
+# Tested on macOS High Sierra (10.13) — pure-Python and prebuilt wheels only,
+# no source-built native dependencies required.
+
+# ── Async / HTTP ──────────────────────────────────────────────────────────
+aiohttp==3.9.5
+aiofiles==23.2.1
+httpx==0.27.2
+requests==2.32.3
+tenacity==8.5.0
+
+# ── Telegram bot ──────────────────────────────────────────────────────────
+# 3.13.x is the highest aiogram release that still supports
+# pydantic 2.4–2.9 and Python 3.9.
+aiogram==3.13.1
+
+# ── Web dashboard ─────────────────────────────────────────────────────────
+flask==3.0.3
+flask-cors==4.0.1
+werkzeug==3.0.4
+
+# ── Database ──────────────────────────────────────────────────────────────
+sqlalchemy==2.0.30
+aiosqlite==0.20.0
+greenlet==3.0.3
+
+# ── Config / validation ───────────────────────────────────────────────────
+# pydantic 2.7.x ships macOS x86_64 10.13-compatible wheels (pydantic-core).
+pydantic==2.7.4
+# 2.7.0 introduces `NoDecode` annotation used by app/config.py
+# to keep TELEGRAM_ADMIN_IDS as a comma-separated string instead of JSON.
+pydantic-settings==2.7.0
+python-dotenv==1.0.1
+
+# ── Logging ───────────────────────────────────────────────────────────────
+loguru==0.7.2
+structlog==24.1.0
+
+# ── Numerics ──────────────────────────────────────────────────────────────
+# numpy 1.26.x has prebuilt cp39 macosx_10_9_x86_64 wheels.
+numpy==1.26.4
+# pandas 2.2.2 has prebuilt cp39 macosx_10_9_x86_64 wheels (uses numpy 1.26).
+pandas==2.2.2
+
+# ── Monitoring ────────────────────────────────────────────────────────────
+psutil==5.9.8
+
+# ── Scheduling ────────────────────────────────────────────────────────────
+apscheduler==3.10.4
+
+# ── Utilities ─────────────────────────────────────────────────────────────
+python-dateutil==2.9.0
+pytz==2024.1
+tzdata==2024.1
+
+# ── AI Integration ────────────────────────────────────────────────────────
+# (aiohttp already listed above — used for all AI API calls)
+# No additional packages required:
+#   Google OAuth device flow → pure aiohttp + stdlib
+#   OpenAI browser flow      → stdlib http.server + webbrowser + aiohttp
