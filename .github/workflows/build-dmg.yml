@@ -1,0 +1,168 @@
+name: Build macOS DMG (High Sierra 10.13+)
+
+# Builds ETHSignalBot.dmg on GitHub's Intel macOS runner, targeting macOS
+# 10.13 High Sierra. The resulting .dmg bundles Python 3.9 + all runtime
+# deps (greenlet compiled from source against 10.13 SDK target) into a
+# double-clickable .app, so end-users need no Xcode / no pip / no shell.
+#
+# Artifact: ETHSignalBot-macOS-HighSierra.dmg (attached to every run)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-dmg:
+    # macos-13 is the Intel runner (x86_64). macos-14+ are arm64 only.
+    # User's iMac is Intel, so we target x86_64 explicitly.
+    runs-on: macos-13
+
+    env:
+      # Every C extension compiled during this job targets High Sierra.
+      MACOSX_DEPLOYMENT_TARGET: "10.13"
+      # Force x86_64 single-arch builds (Intel iMac target).
+      ARCHFLAGS: "-arch x86_64"
+      # Also enforced via _PYTHON_HOST_PLATFORM so pip tags wheels correctly.
+      _PYTHON_HOST_PLATFORM: "macosx-10.13-x86_64"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Python 3.9 from python.org (targets macOS 10.9+)
+        # The GitHub-hosted setup-python builds target macOS 11+, so Python
+        # itself won't launch on High Sierra. We install the python.org Intel
+        # pkg instead — it has LC_VERSION_MIN_MACOSX = 10.9, so the bundled
+        # Python runs all the way back to 10.9.
+        run: |
+          PY_VER=3.9.13
+          PKG=python-${PY_VER}-macosx10.9.pkg
+          curl -fL -o "/tmp/${PKG}" "https://www.python.org/ftp/python/${PY_VER}/${PKG}"
+          sudo installer -pkg "/tmp/${PKG}" -target /
+          PY_BIN=/Library/Frameworks/Python.framework/Versions/3.9/bin
+          "${PY_BIN}/python3" --version
+          "${PY_BIN}/python3" -m ensurepip --upgrade
+          echo "${PY_BIN}" >> "$GITHUB_PATH"
+          # Also alias `python` → python3 for the rest of the job.
+          sudo ln -sf "${PY_BIN}/python3" "${PY_BIN}/python"
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          xcode-select -p
+          python --version
+          pip --version
+          echo "MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
+          echo "ARCHFLAGS=$ARCHFLAGS"
+
+      - name: Upgrade pip + install build tooling
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install "py2app==0.28.8" Pillow
+
+      - name: Install runtime dependencies
+        # greenlet 3.0.3 has no 10.13 wheel on PyPI; it is compiled here
+        # from source with MACOSX_DEPLOYMENT_TARGET=10.13 so the resulting
+        # .so runs on High Sierra. Everything else resolves to prebuilt
+        # macosx_10_9_x86_64 wheels.
+        run: |
+          pip install -r requirements.txt
+
+      - name: Verify greenlet is compiled for 10.13
+        run: |
+          SO=$(python -c "import greenlet, os; print(os.path.dirname(greenlet.__file__))")/_greenlet.cpython-39-darwin.so
+          echo "greenlet .so: $SO"
+          otool -l "$SO" | grep -A3 LC_VERSION_MIN_MACOSX || \
+            otool -l "$SO" | grep -A3 LC_BUILD_VERSION
+
+      - name: Generate placeholder .icns if missing
+        run: |
+          mkdir -p resources
+          if [ ! -f resources/icon.icns ]; then
+            python - <<'PY'
+          from PIL import Image, ImageDraw
+          img = Image.new("RGBA", (512, 512), (31, 111, 235, 255))
+          d = ImageDraw.Draw(img)
+          d.ellipse([40, 40, 472, 472], fill=(15, 30, 60, 255))
+          img.save("resources/_icon_tmp.png")
+          PY
+            ICONSET="resources/icon.iconset"
+            mkdir -p "$ICONSET"
+            for size in 16 32 64 128 256 512; do
+              sips -z $size $size resources/_icon_tmp.png \
+                --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+              double=$((size * 2))
+              if [ $double -le 512 ]; then
+                sips -z $double $double resources/_icon_tmp.png \
+                  --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+              fi
+            done
+            iconutil -c icns "$ICONSET" -o resources/icon.icns
+            rm -rf "$ICONSET" resources/_icon_tmp.png
+          fi
+
+      - name: Build .app bundle with py2app
+        run: |
+          rm -rf build dist
+          python setup.py py2app 2>&1 | tee py2app_build.log
+          test -d dist/ETHSignalBot.app
+
+      - name: Copy runtime assets into .app
+        run: |
+          RES="dist/ETHSignalBot.app/Contents/Resources"
+          cp -n .env.example "$RES/.env.example" || true
+          mkdir -p "$RES/data" "$RES/logs"
+
+      - name: Show bundled Python targets
+        run: |
+          PY_BIN=$(find dist/ETHSignalBot.app -name "python*" -type f | head -1)
+          echo "Bundled python: $PY_BIN"
+          [ -n "$PY_BIN" ] && otool -l "$PY_BIN" | grep -A3 LC_VERSION_MIN_MACOSX || true
+          [ -n "$PY_BIN" ] && otool -l "$PY_BIN" | grep -A3 LC_BUILD_VERSION || true
+
+      - name: Assemble DMG
+        run: |
+          DMG_NAME="ETHSignalBot-macOS-HighSierra.dmg"
+          STAGING=".dmg_staging"
+          rm -rf "$STAGING" "$DMG_NAME" ETHSignalBot_rw.dmg
+          mkdir "$STAGING"
+          cp -R dist/ETHSignalBot.app "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create \
+            -volname "ETH Signal Bot" \
+            -srcfolder "$STAGING" \
+            -ov -format UDRW -fs HFS+ \
+            ETHSignalBot_rw.dmg
+          hdiutil convert ETHSignalBot_rw.dmg \
+            -format UDZO -imagekey zlib-level=9 \
+            -o "$DMG_NAME"
+          rm -f ETHSignalBot_rw.dmg
+          rm -rf "$STAGING"
+          ls -lh "$DMG_NAME"
+
+      - name: Upload DMG as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ETHSignalBot-macOS-HighSierra
+          path: ETHSignalBot-macOS-HighSierra.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload py2app build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: py2app-build-log
+          path: py2app_build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Attach DMG to GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ETHSignalBot-macOS-HighSierra.dmg
