@@ -313,8 +313,11 @@ class AppConfig(BaseSettings):
     deribit_client_secret: str = Field(default="")
 
     # ── Database ─────────────────────────────────────────────────────────────
+    # Sync SQLAlchemy URL — uses the stdlib `sqlite3` driver (no greenlet,
+    # no aiosqlite). The repository wraps blocking calls in asyncio.to_thread
+    # to keep the async API surface for callers.
     database_url: str = Field(
-        default="sqlite+aiosqlite:///./data/signals.db"
+        default="sqlite:///./data/signals.db"
     )
 
     # ── Operational mode ─────────────────────────────────────────────────────
@@ -470,8 +473,8 @@ PAPER_MODE=true
 SCAN_INTERVAL_SECONDS=120
 LOG_LEVEL=INFO
 
-# Database
-DATABASE_URL=sqlite+aiosqlite:///./data/signals.db
+# Database (sync sqlite — no greenlet/aiosqlite needed)
+DATABASE_URL=sqlite:///./data/signals.db
 
 # Deribit settings
 DERIBIT__USE_TESTNET=false

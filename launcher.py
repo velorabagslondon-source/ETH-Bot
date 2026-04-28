@@ -478,7 +478,7 @@ DERIBIT_CLIENT_SECRET={e['db_secret'].get().strip()}
 PAPER_MODE={'true' if c['paper'].get() else 'false'}
 SCAN_INTERVAL_SECONDS={e['scan_ivl'].get().strip() or '120'}
 LOG_LEVEL=INFO
-DATABASE_URL=sqlite+aiosqlite:///./data/signals.db
+DATABASE_URL=sqlite:///./data/signals.db
 
 DERIBIT__USE_TESTNET={'true' if c['testnet'].get() else 'false'}
 DERIBIT__REQUEST_TIMEOUT_SECONDS=15
