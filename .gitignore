@@ -12,6 +12,13 @@ dist/
 venv/
 env/
 .python-version
+.buildozer-venv/
+
+# Buildozer + APK artefacts
+.buildozer/
+bin/
+*.apk
+*.aab
 
 # Local config / runtime data
 .env
