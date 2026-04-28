@@ -120,9 +120,9 @@ class CandidateRecord(Base):
     grade = Column(String(5), nullable=True)
     evaluated_at = Column(DateTime(timezone=True), nullable=False, default=func.now())
 
-    __table_args__ = (
-        Index("ix_candidates_scan_id", "scan_id"),
-    )
+    # `scan_id` already declares `index=True` above, which auto-creates
+    # `ix_candidates_scan_id`. No additional Index() needed; defining one with
+    # the same name causes "index already exists" on fresh DB initialization.
 
 
 class TradeRecord(Base):

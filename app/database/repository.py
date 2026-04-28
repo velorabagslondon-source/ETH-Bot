@@ -1,21 +1,35 @@
 """
 app/database/repository.py
 
-Async repository layer for all database operations.
-Uses SQLAlchemy async session with aiosqlite.
+Repository layer for all database operations.
+
+Implementation note (Android / High Sierra compatibility):
+The original implementation used SQLAlchemy's async API (``create_async_engine``
++ ``aiosqlite``), which transitively depends on ``greenlet``. ``greenlet`` has
+no prebuilt cp39 wheel for macOS 10.13 and no python-for-android recipe that
+works out-of-the-box for ARM64, so installing it requires a working C/C++
+toolchain on the target — which is not available on the user's High Sierra Mac
+and is awkward to provide via Buildozer.
+
+This module now uses **sync SQLAlchemy + the stdlib ``sqlite3`` driver**, which
+is pure-Python from the application's perspective and bundled with CPython on
+every supported platform. To keep the public API and all caller code unchanged,
+each method is still ``async def`` but offloads the blocking SQLAlchemy work to
+a worker thread via ``asyncio.to_thread`` (Python 3.9+).
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import create_engine, func as sqlfunc, select, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_config
 from app.database.models import (
     Base,
-    CandidateRecord,
     PerformanceRecord,
     PortfolioStateRecord,
     SignalRecord,
@@ -31,40 +45,61 @@ log = get_logger("database")
 UTC = timezone.utc
 
 
+def _normalise_sync_url(url: str) -> str:
+    """Strip async driver hints so sync SQLAlchemy can open the same SQLite file."""
+    if url.startswith("sqlite+aiosqlite://"):
+        return "sqlite://" + url[len("sqlite+aiosqlite://"):]
+    if url.startswith("postgresql+asyncpg://"):
+        return "postgresql://" + url[len("postgresql+asyncpg://"):]
+    return url
+
+
 class Database:
-    """Async SQLAlchemy database manager."""
+    """Sync SQLAlchemy database manager exposing an async-shaped interface."""
 
     def __init__(self, url: Optional[str] = None) -> None:
         cfg = get_config()
-        self._url = url or cfg.database_url
-        self._engine = create_async_engine(
+        raw_url = url or cfg.database_url
+        self._url = _normalise_sync_url(raw_url)
+        self._engine: Engine = create_engine(
             self._url,
             echo=False,
+            future=True,
             connect_args={"check_same_thread": False} if "sqlite" in self._url else {},
         )
-        self._session_factory = async_sessionmaker(
+        self._session_factory = sessionmaker(
             self._engine,
             expire_on_commit=False,
-            class_=AsyncSession,
+            class_=Session,
+            future=True,
         )
+
+    # ── Lifecycle ──────────────────────────────────────────────────────────
 
     async def init_db(self) -> None:
         """Create all tables if they don't exist."""
-        async with self._engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        await asyncio.to_thread(self._init_db_sync)
         log.info("Database initialized", url=self._url)
 
-    async def close(self) -> None:
-        await self._engine.dispose()
+    def _init_db_sync(self) -> None:
+        Base.metadata.create_all(self._engine)
 
-    def session(self) -> AsyncSession:
+    async def close(self) -> None:
+        await asyncio.to_thread(self._engine.dispose)
+
+    def session(self) -> Session:
         return self._session_factory()
 
     # ── Signal operations ──────────────────────────────────────────────────
 
     async def save_signal(self, signal: SignalOutput) -> SignalRecord:
-        async with self.session() as sess:
-            async with sess.begin():
+        rec = await asyncio.to_thread(self._save_signal_sync, signal)
+        log.debug("Signal saved", signal_id=signal.signal_id)
+        return rec
+
+    def _save_signal_sync(self, signal: SignalOutput) -> SignalRecord:
+        with self.session() as sess:
+            with sess.begin():
                 rec = SignalRecord(
                     signal_id=signal.signal_id,
                     instrument_name=signal.instrument_name,
@@ -102,61 +137,88 @@ class Database:
                 rec.set_components(signal.components)
                 rec.set_notes(signal.notes)
                 sess.add(rec)
-        log.debug("Signal saved", signal_id=signal.signal_id)
+            sess.refresh(rec)
+            sess.expunge(rec)
         return rec
 
     async def get_signal(self, signal_id: str) -> Optional[SignalRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+        return await asyncio.to_thread(self._get_signal_sync, signal_id)
+
+    def _get_signal_sync(self, signal_id: str) -> Optional[SignalRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(SignalRecord).where(SignalRecord.signal_id == signal_id)
             )
-            return result.scalar_one_or_none()
+            rec = result.scalar_one_or_none()
+            if rec is not None:
+                sess.expunge(rec)
+            return rec
 
     async def get_active_signals(self) -> List[SignalRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+        return await asyncio.to_thread(self._get_active_signals_sync)
+
+    def _get_active_signals_sync(self) -> List[SignalRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(SignalRecord).where(
                     SignalRecord.status.in_(["PENDING_ENTRY", "ACTIVE"])
                 )
             )
-            return list(result.scalars().all())
+            recs = list(result.scalars().all())
+            for rec in recs:
+                sess.expunge(rec)
+            return recs
 
     async def update_signal_status(self, signal_id: str, status: str) -> None:
-        async with self.session() as sess:
-            async with sess.begin():
-                await sess.execute(
+        await asyncio.to_thread(self._update_signal_status_sync, signal_id, status)
+
+    def _update_signal_status_sync(self, signal_id: str, status: str) -> None:
+        with self.session() as sess:
+            with sess.begin():
+                sess.execute(
                     update(SignalRecord)
                     .where(SignalRecord.signal_id == signal_id)
                     .values(status=status)
                 )
 
     async def get_daily_signal_count(self, date: Optional[datetime] = None) -> int:
-        from sqlalchemy import func as sqlfunc
+        return await asyncio.to_thread(self._get_daily_signal_count_sync, date)
+
+    def _get_daily_signal_count_sync(self, date: Optional[datetime]) -> int:
         date = date or datetime.now(tz=UTC)
         day_start = date.replace(hour=0, minute=0, second=0, microsecond=0)
-        async with self.session() as sess:
-            result = await sess.execute(
+        with self.session() as sess:
+            result = sess.execute(
                 select(sqlfunc.count(SignalRecord.id)).where(
                     SignalRecord.generated_at >= day_start,
                     SignalRecord.grade.in_(["A+", "A", "B"]),
                 )
             )
-            return result.scalar_one() or 0
+            return int(result.scalar_one() or 0)
 
     async def get_recent_signals(self, limit: int = 10) -> List[SignalRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+        return await asyncio.to_thread(self._get_recent_signals_sync, limit)
+
+    def _get_recent_signals_sync(self, limit: int) -> List[SignalRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(SignalRecord)
                 .order_by(SignalRecord.generated_at.desc())
                 .limit(limit)
             )
-            return list(result.scalars().all())
+            recs = list(result.scalars().all())
+            for rec in recs:
+                sess.expunge(rec)
+            return recs
 
     # ── Trade operations ───────────────────────────────────────────────────
 
     async def save_trade(self, trade: PaperTrade, signal: SignalOutput) -> TradeRecord:
-        async with self.session() as sess:
-            async with sess.begin():
+        return await asyncio.to_thread(self._save_trade_sync, trade, signal)
+
+    def _save_trade_sync(self, trade: PaperTrade, signal: SignalOutput) -> TradeRecord:
+        with self.session() as sess:
+            with sess.begin():
                 rec = TradeRecord(
                     signal_id=trade.signal_id,
                     instrument_name=trade.instrument_name,
@@ -174,12 +236,17 @@ class Database:
                     regime_entry=signal.regime,
                 )
                 sess.add(rec)
+            sess.refresh(rec)
+            sess.expunge(rec)
         return rec
 
     async def update_trade_outcome(self, outcome: TradeOutcome) -> None:
-        async with self.session() as sess:
-            async with sess.begin():
-                await sess.execute(
+        await asyncio.to_thread(self._update_trade_outcome_sync, outcome)
+
+    def _update_trade_outcome_sync(self, outcome: TradeOutcome) -> None:
+        with self.session() as sess:
+            with sess.begin():
+                sess.execute(
                     update(TradeRecord)
                     .where(TradeRecord.signal_id == outcome.signal_id)
                     .values(
@@ -198,27 +265,42 @@ class Database:
                 )
 
     async def get_closed_trades(self, limit: int = 200) -> List[TradeRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+        return await asyncio.to_thread(self._get_closed_trades_sync, limit)
+
+    def _get_closed_trades_sync(self, limit: int) -> List[TradeRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(TradeRecord)
                 .where(TradeRecord.status == "CLOSED")
                 .order_by(TradeRecord.entry_dt.desc())
                 .limit(limit)
             )
-            return list(result.scalars().all())
+            recs = list(result.scalars().all())
+            for rec in recs:
+                sess.expunge(rec)
+            return recs
 
     async def get_open_trades(self) -> List[TradeRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+        return await asyncio.to_thread(self._get_open_trades_sync)
+
+    def _get_open_trades_sync(self) -> List[TradeRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(TradeRecord).where(TradeRecord.status.in_(["OPEN", "PARTIAL"]))
             )
-            return list(result.scalars().all())
+            recs = list(result.scalars().all())
+            for rec in recs:
+                sess.expunge(rec)
+            return recs
 
     # ── Performance operations ─────────────────────────────────────────────
 
     async def save_performance(self, summary: PerformanceSummary) -> None:
-        async with self.session() as sess:
-            async with sess.begin():
+        await asyncio.to_thread(self._save_performance_sync, summary)
+
+    def _save_performance_sync(self, summary: PerformanceSummary) -> None:
+        with self.session() as sess:
+            with sess.begin():
                 rec = PerformanceRecord(
                     window_label=summary.window_label,
                     total_trades=summary.total_trades,
@@ -235,15 +317,23 @@ class Database:
                 )
                 sess.add(rec)
 
-    async def get_latest_performance(self, window: str = "all_time") -> Optional[PerformanceRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+    async def get_latest_performance(
+        self, window: str = "all_time"
+    ) -> Optional[PerformanceRecord]:
+        return await asyncio.to_thread(self._get_latest_performance_sync, window)
+
+    def _get_latest_performance_sync(self, window: str) -> Optional[PerformanceRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(PerformanceRecord)
                 .where(PerformanceRecord.window_label == window)
                 .order_by(PerformanceRecord.computed_at.desc())
                 .limit(1)
             )
-            return result.scalar_one_or_none()
+            rec = result.scalar_one_or_none()
+            if rec is not None:
+                sess.expunge(rec)
+            return rec
 
     # ── Portfolio state ────────────────────────────────────────────────────
 
@@ -259,8 +349,33 @@ class Database:
         total_pnl: float,
         daily_signals: int,
     ) -> None:
-        async with self.session() as sess:
-            async with sess.begin():
+        await asyncio.to_thread(
+            self._save_portfolio_state_sync,
+            open_trades,
+            open_calls,
+            open_puts,
+            daily_premium,
+            loss_streak,
+            stress_blocked,
+            stress_reason,
+            total_pnl,
+            daily_signals,
+        )
+
+    def _save_portfolio_state_sync(
+        self,
+        open_trades: int,
+        open_calls: int,
+        open_puts: int,
+        daily_premium: float,
+        loss_streak: int,
+        stress_blocked: bool,
+        stress_reason: Optional[str],
+        total_pnl: float,
+        daily_signals: int,
+    ) -> None:
+        with self.session() as sess:
+            with sess.begin():
                 rec = PortfolioStateRecord(
                     open_trades=open_trades,
                     open_calls=open_calls,
@@ -275,10 +390,16 @@ class Database:
                 sess.add(rec)
 
     async def get_latest_portfolio_state(self) -> Optional[PortfolioStateRecord]:
-        async with self.session() as sess:
-            result = await sess.execute(
+        return await asyncio.to_thread(self._get_latest_portfolio_state_sync)
+
+    def _get_latest_portfolio_state_sync(self) -> Optional[PortfolioStateRecord]:
+        with self.session() as sess:
+            result = sess.execute(
                 select(PortfolioStateRecord)
                 .order_by(PortfolioStateRecord.snapshot_dt.desc())
                 .limit(1)
             )
-            return result.scalar_one_or_none()
+            rec = result.scalar_one_or_none()
+            if rec is not None:
+                sess.expunge(rec)
+            return rec
